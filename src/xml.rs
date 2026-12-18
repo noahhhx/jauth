@@ -129,11 +129,130 @@ fn index_of_opaque_open(s: &str) -> Result<Option<usize>, Error> {
 /// DOCTYPE (tolerated there, but never expanded) removed.
 fn prepare(xml: &[u8]) -> Result<Cow<'_, str>, Error> {
     let xml = xml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml);
-    let text = std::str::from_utf8(xml).map_err(|_| Error::Protocol)?;
+    let text = match std::str::from_utf8(xml) {
+        Ok(text) => text,
+        Err(e) => {
+            let (good, bad) = xml.split_at(e.valid_up_to());
+            // Safe to unwrap: `valid_up_to` marks the end of the valid UTF-8 prefix.
+            let good = std::str::from_utf8(good).unwrap_or_default();
+            if parser_reads_to_end(good) {
+                eprintln!("[Fatal Error] :-1:-1: {}", malformed_sequence(bad));
+            }
+            return Err(Error::Protocol);
+        }
+    };
     if !xml_declaration_is_supported(text) {
         return Err(Error::Protocol);
     }
     Ok(without_doctype(text))
+}
+
+/// Xerces decodes the input lazily: a malformed byte sequence is only noticed once the parser
+/// has consumed everything before it, so an earlier well-formedness error hides it. This tells
+/// whether `good`, the text before the bad bytes, parses up to its end without such an error.
+fn parser_reads_to_end(good: &str) -> bool {
+    let unfinished_declaration = good.starts_with("<?xml") && !good.contains("?>");
+    if unfinished_declaration {
+        return true;
+    }
+    if !xml_declaration_is_supported(good) {
+        return false;
+    }
+    let text = without_doctype(good);
+    let Err(e) = Document::parse_with_options(&text, ParsingOptions::default()) else {
+        return true;
+    };
+    match e {
+        roxmltree::Error::UnexpectedEndOfStream
+        | roxmltree::Error::UnclosedRootNode
+        | roxmltree::Error::NoRootNode
+        // A complete DOCTYPE was removed above, so this one is still being read.
+        | roxmltree::Error::DtdDetected => true,
+        // Reported only once a construct is complete, and Xerces rejects each as soon as it
+        // sees it, so cutting the text short does not explain them.
+        roxmltree::Error::UnexpectedCloseTag(..)
+        | roxmltree::Error::DuplicatedAttribute(..)
+        | roxmltree::Error::DuplicatedNamespace(..)
+        | roxmltree::Error::UnknownNamespace(..)
+        | roxmltree::Error::UnknownEntityReference(..)
+        | roxmltree::Error::InvalidAttributeValue(_)
+        | roxmltree::Error::InvalidCharacterData(_)
+        | roxmltree::Error::InvalidComment(_) => false,
+        _ => {
+            // An error inside the construct still being read at the end of the text may just be
+            // the construct being cut short; anything before it is a real error.
+            let pos = e.pos();
+            let offset: usize = text
+                .split_inclusive('\n')
+                .take(pos.row.saturating_sub(1) as usize)
+                .map(str::len)
+                .sum::<usize>()
+                + text
+                    .split_inclusive('\n')
+                    .nth(pos.row.saturating_sub(1) as usize)
+                    .map_or(0, |l| {
+                        l.char_indices()
+                            .nth(pos.col.saturating_sub(1) as usize)
+                            .map_or(l.len(), |(i, _)| i)
+                    });
+            let unfinished = text.rfind(['<', '&']).unwrap_or(text.len());
+            // A `<` that no markup can start with is rejected as soon as the next character
+            // shows it, so only a bare opener (or the start of a comment, CDATA section or
+            // DOCTYPE) is still undecided.
+            let tail = text.get(offset..).unwrap_or_default();
+            let undecided = tail.chars().count() <= 1
+                || ["<!--", "<![CDATA[", "<!DOCTYPE"]
+                    .iter()
+                    .any(|opener| opener.starts_with(tail));
+            offset >= unfinished && (undecided || !matches!(e, roxmltree::Error::UnknownToken(_)))
+        }
+    }
+}
+
+/// The message of the `MalformedByteSequenceException` Xerces' `UTF8Reader` throws for the
+/// invalid UTF-8 sequence at the start of `bytes`.
+fn malformed_sequence(bytes: &[u8]) -> String {
+    let at = |i: usize| bytes.get(i).copied();
+    let continuation = |b: Option<u8>| b.is_some_and(|b| b & 0xC0 == 0x80);
+    let invalid = |position: u8, count: u8| {
+        format!("Invalid byte {position} of {count}-byte UTF-8 sequence.")
+    };
+    let expected = |position: u8, count: u8| {
+        format!("Expected byte {position} of {count}-byte UTF-8 sequence.")
+    };
+    // Checks continuation byte number `position` (1-based index into `bytes` is `position - 1`).
+    let step = |position: u8, count: u8, ok: bool| -> Option<String> {
+        match at(usize::from(position) - 1) {
+            None => Some(expected(position, count)),
+            Some(_) if !ok => Some(invalid(position, count)),
+            Some(_) => None,
+        }
+    };
+    let b0 = at(0).unwrap_or(0);
+    let b1 = at(1);
+    if b0 & 0xE0 == 0xC0 && b0 & 0x1E != 0 {
+        step(2, 2, continuation(b1)).unwrap_or_default()
+    } else if b0 & 0xF0 == 0xE0 {
+        let ok1 = continuation(b1)
+            && !(b0 == 0xED && b1.is_some_and(|b| b >= 0xA0))
+            && !(b0 & 0x0F == 0 && b1.is_some_and(|b| b & 0x20 == 0));
+        step(2, 3, ok1)
+            .or_else(|| step(3, 3, continuation(at(2))))
+            .unwrap_or_default()
+    } else if b0 & 0xF8 == 0xF0 {
+        let ok1 = continuation(b1) && !(b1.is_some_and(|b| b & 0x30 == 0) && b0 & 0x07 == 0);
+        step(2, 4, ok1)
+            .or_else(|| step(3, 4, continuation(at(2))))
+            .or_else(|| step(4, 4, continuation(at(3))))
+            .unwrap_or_else(|| {
+                let uuuuu = ((b0 << 2) & 0x1C) | ((b1.unwrap_or(0) >> 4) & 0x03);
+                format!(
+                    "High surrogate bits in UTF-8 sequence must not exceed 0x10 but found 0x{uuuuu:x}."
+                )
+            })
+    } else {
+        invalid(1, 1)
+    }
 }
 
 /// Entities declared in a DOCTYPE are never expanded by the Java parser, so a reference to one
@@ -643,5 +762,47 @@ mod tests {
             parse_auth_request(xml.as_bytes()).unwrap().login_url,
             "a\nb\nc"
         );
+    }
+
+    #[test]
+    fn malformed_utf8_messages_follow_the_xerces_reader() {
+        let msg = |b: &[u8]| malformed_sequence(b);
+        assert_eq!(msg(b"\xff"), "Invalid byte 1 of 1-byte UTF-8 sequence.");
+        assert_eq!(msg(b"\xc0\x80"), "Invalid byte 1 of 1-byte UTF-8 sequence.");
+        assert_eq!(msg(b"\xc3("), "Invalid byte 2 of 2-byte UTF-8 sequence.");
+        assert_eq!(msg(b"\xc3"), "Expected byte 2 of 2-byte UTF-8 sequence.");
+        assert_eq!(
+            msg(b"\xed\xa0\x80"),
+            "Invalid byte 2 of 3-byte UTF-8 sequence."
+        );
+        assert_eq!(
+            msg(b"\xe2\x82("),
+            "Invalid byte 3 of 3-byte UTF-8 sequence."
+        );
+        assert_eq!(
+            msg(b"\xe2\x82"),
+            "Expected byte 3 of 3-byte UTF-8 sequence."
+        );
+        assert_eq!(
+            msg(b"\xf0\x9f\x98"),
+            "Expected byte 4 of 4-byte UTF-8 sequence."
+        );
+        assert_eq!(
+            msg(b"\xf0\x80\x80\x80"),
+            "Invalid byte 2 of 4-byte UTF-8 sequence."
+        );
+        assert_eq!(
+            msg(b"\xf4\x90\x80\x80"),
+            "High surrogate bits in UTF-8 sequence must not exceed 0x10 but found 0x11."
+        );
+    }
+
+    #[test]
+    fn a_decoding_error_is_hidden_by_an_earlier_well_formedness_error() {
+        assert!(parser_reads_to_end("<c><opaque/><sso-v2-login>"));
+        assert!(parser_reads_to_end("<c><a"));
+        assert!(parser_reads_to_end("<c/>"));
+        assert!(!parser_reads_to_end("<c><a></b>"));
+        assert!(!parser_reads_to_end("<c><a x=\"1\" x=\"2\"/>"));
     }
 }

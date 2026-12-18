@@ -189,7 +189,43 @@ impl Deadline {
     }
 }
 
+/// A failed attempt, and whether the JDK client would transparently try the request again:
+/// it does so (once) for an idempotent request when the connection ends or is reset before a
+/// single response byte arrived, including during the TLS handshake.
+struct Attempt {
+    failure: Failure,
+    retry: bool,
+}
+
+impl From<Failure> for Attempt {
+    fn from(failure: Failure) -> Attempt {
+        Attempt {
+            failure,
+            retry: false,
+        }
+    }
+}
+
+/// An I/O error that means the peer went away rather than answered or timed out.
+fn peer_gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+fn io_attempt(e: &io::Error) -> Attempt {
+    Attempt {
+        failure: classify(e),
+        retry: peer_gone(e),
+    }
+}
+
 impl Client {
+    /// One request, with the JDK's single automatic retry for `GET`s that hit a dead connection.
     fn exchange(
         &self,
         uri: &Uri,
@@ -198,6 +234,25 @@ impl Client {
         body: &[u8],
         read_body: bool,
     ) -> Result<Reply, Failure> {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self.attempt(uri, method, headers, body, read_body) {
+                Ok(reply) => return Ok(reply),
+                Err(a) if a.retry && method == "GET" && attempts < 2 => {}
+                Err(a) => return Err(a.failure),
+            }
+        }
+    }
+
+    fn attempt(
+        &self,
+        uri: &Uri,
+        method: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        read_body: bool,
+    ) -> Result<Reply, Attempt> {
         check_uri(uri)?;
         let deadline = Deadline::new(self.timeout);
         let host = uri.host().ok_or(Failure::Other)?;
@@ -215,7 +270,7 @@ impl Client {
 
         set_timeouts(&tcp, deadline.remaining()?)?;
         while conn.is_handshaking() {
-            conn.complete_io(&mut tcp).map_err(|e| classify(&e))?;
+            conn.complete_io(&mut tcp).map_err(|e| io_attempt(&e))?;
         }
         let mut stream = StreamOwned::new(conn, tcp);
 
@@ -230,15 +285,20 @@ impl Client {
         stream
             .write_all(&request)
             .and_then(|_| stream.flush())
-            .map_err(|e| classify(&e))?;
+            .map_err(|e| io_attempt(&e))?;
 
         let mut reader = Reader {
             stream,
             buf: Vec::new(),
             pos: 0,
+            received: false,
+            gone: false,
         };
         set_timeouts(&reader.stream.sock, deadline.remaining()?)?;
-        let (status, reply_headers) = reader.read_head()?;
+        let (status, reply_headers) = reader.read_head().map_err(|failure| Attempt {
+            failure,
+            retry: reader.gone && !reader.received,
+        })?;
         let mut reply = Reply {
             status,
             headers: reply_headers,
@@ -292,6 +352,10 @@ struct Reader {
     stream: StreamOwned<ClientConnection, TcpStream>,
     buf: Vec<u8>,
     pos: usize,
+    /// Whether any response byte has arrived.
+    received: bool,
+    /// Whether the last read failed because the peer ended or reset the connection.
+    gone: bool,
 }
 
 impl Reader {
@@ -305,11 +369,19 @@ impl Reader {
         let mut chunk = [0u8; 8192];
         match self.stream.read(&mut chunk) {
             Ok(n) => {
+                self.received |= n > 0;
+                self.gone = n == 0;
                 self.buf.extend_from_slice(&chunk[..n]);
                 Ok(n)
             }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
-            Err(e) => Err(classify(&e)),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                self.gone = true;
+                Ok(0)
+            }
+            Err(e) => {
+                self.gone = peer_gone(&e);
+                Err(classify(&e))
+            }
         }
     }
 

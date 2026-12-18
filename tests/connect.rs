@@ -548,6 +548,34 @@ fn a_gateway_that_does_not_speak_tls_is_a_tls_failure() {
 }
 
 #[test]
+fn a_probe_is_retried_once_when_the_connection_dies_before_any_answer() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = accepted.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let out = jauth(
+        &[
+            "connect",
+            &format!("--host=localhost:{port}"),
+            "--no-cert-check=true",
+        ],
+        "",
+    );
+    assert!(
+        out.stderr.starts_with("ERROR: TLS verification failed"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
 fn a_gateway_that_never_answers_times_out() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
