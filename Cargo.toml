@@ -2,6 +2,7 @@
 name = "jauth"
 version = "0.0.5"
 edition = "2024"
+rust-version = "1.88"
 description = "Connect to an openconnect VPN via AnyConnect SAML"
 license = "MIT"
 readme = "README.md"
