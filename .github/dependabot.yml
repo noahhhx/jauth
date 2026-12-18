@@ -1,12 +1,12 @@
 version: 2
 
 updates:
-  - package-ecosystem: maven
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
     groups:
-      maven:
+      cargo:
         update-types: [minor, patch]
 
   - package-ecosystem: github-actions

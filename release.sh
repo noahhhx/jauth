@@ -13,18 +13,20 @@ if [[ -n $(git status --porcelain) ]]; then
   exit 1
 fi
 
-NEXT_VERSION=$(echo "$VERSION" | awk -F. '{printf "%d.%d.%d", $1, $2, $3+1}')-SNAPSHOT
+# The tree is clean (checked above), so any failure from here on can restore the version bump.
+trap 'git checkout -- Cargo.toml Cargo.lock' ERR
 
-mvn versions:set -DnewVersion="$VERSION"
-rm -f pom.xml.versionsBackup
-git add pom.xml
+# The [package] version is the first `version = ` line in Cargo.toml; in Cargo.lock it
+# is the line right after `name = "jauth"`.
+sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
+sed -i "/^name = \"jauth\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/}" Cargo.lock
+
+# Fail before committing anything if the two files disagree.
+cargo update --workspace --locked
+
+git add Cargo.toml Cargo.lock
 git commit -m "release $VERSION"
 git tag "v$VERSION"
-
-mvn versions:set -DnewVersion="$NEXT_VERSION"
-rm -f pom.xml.versionsBackup
-git add pom.xml
-git commit -m "back to dev $NEXT_VERSION"
 
 git push origin main "v$VERSION"
 
