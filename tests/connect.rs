@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::time::Duration;
+
 use support::{
     AUTH_COMPLETE, AUTH_REQUEST, Fakes, Framing, Gateway, Output, Response, happy_gateway, jauth,
     jauth_with,
@@ -597,6 +599,105 @@ fn a_gateway_that_never_answers_times_out() {
     assert!(started.elapsed() < std::time::Duration::from_secs(8));
     assert_eq!(out.stderr, "ERROR: Network error probing gateway: {}\n");
     assert_eq!(out.code, 4);
+}
+
+/// A gateway whose probe answer is `probe`, followed by the happy path.
+fn gateway_probing_with(probe: impl Fn() -> Response + Send + Sync + 'static) -> Gateway {
+    Gateway::start(move |req| match (req.method.as_str(), req.body.as_str()) {
+        ("GET", _) => probe(),
+        (_, body) if body.contains("type=\"init\"") => Response::ok(AUTH_REQUEST),
+        _ => Response::ok(AUTH_COMPLETE),
+    })
+}
+
+#[test]
+fn the_timeout_is_a_deadline_for_the_response_head_not_for_each_read() {
+    // Java's request timeout fires after 2s however steadily the bytes keep coming.
+    let head = b"HTTP/1.1 404 Not Found Here Ok\r\nContent-Length: 0\r\n\r\n";
+    let gw = gateway_probing_with(move || Response::raw(head).paced(0, Duration::from_millis(250)));
+    let fakes = Fakes::new(0);
+    let started = std::time::Instant::now();
+    let out = connect(&gw, &fakes, &["--timeout=2"], "");
+    let elapsed = started.elapsed();
+    assert_eq!(out.stderr, "ERROR: Network error probing gateway: {}\n");
+    assert_eq!(out.code, 4);
+    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+#[test]
+fn the_probe_body_is_not_covered_by_the_timeout() {
+    // The JDK drops the timer once the headers are in, so a slow body is just slow.
+    let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde";
+    let gw = gateway_probing_with(move || {
+        Response::raw(wire).paced(wire.len() - 5, Duration::from_millis(600))
+    });
+    let fakes = Fakes::new(0);
+    let out = connect(&gw, &fakes, &["--timeout=2"], "tok\n");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+}
+
+#[test]
+fn a_truncated_probe_body_is_a_network_error() {
+    let gw = gateway_probing_with(|| {
+        Response::raw(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc")
+    });
+    let fakes = Fakes::new(0);
+    let out = connect(&gw, &fakes, &[], "");
+    assert_eq!(out.stderr, "ERROR: Network error probing gateway: {}\n");
+    assert_eq!(out.code, 4);
+}
+
+#[test]
+fn a_truncated_body_on_a_followed_redirect_is_ignored() {
+    let gw = Gateway::start(|req| match (req.method.as_str(), req.target.as_str()) {
+        ("GET", "/") => {
+            Response::raw(b"HTTP/1.1 302 Found\r\nLocation: /n\r\nContent-Length: 100\r\n\r\nabc")
+        }
+        ("GET", _) => Response::ok(""),
+        _ if req.body.contains("type=\"init\"") => Response::ok(AUTH_REQUEST),
+        _ => Response::ok(AUTH_COMPLETE),
+    });
+    let fakes = Fakes::new(0);
+    let out = connect(&gw, &fakes, &[], "tok\n");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(gw.requests()[1].target, "/n");
+}
+
+#[test]
+fn chunked_bodies_the_jdk_rejects_are_network_errors() {
+    for chunked in [
+        // A trailer section: the JDK wants a bare CRLF after the last chunk.
+        &b"3\r\nabc\r\n0\r\nX-T: y\r\n\r\n"[..],
+        // A sign is not a hex digit.
+        b"+3\r\nabc\r\n0\r\n\r\n",
+        b"3\r\nabc\n0\r\n\r\n",
+        b"\r\n0\r\n\r\n",
+        b" 3\r\nabc\r\n0\r\n\r\n",
+    ] {
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        wire.extend_from_slice(chunked);
+        let gw = gateway_probing_with(move || Response::raw(&wire));
+        let fakes = Fakes::new(0);
+        let out = connect(&gw, &fakes, &[], "");
+        assert_eq!(
+            out.stderr,
+            "ERROR: Network error probing gateway: {}\n",
+            "{:?}",
+            String::from_utf8_lossy(chunked)
+        );
+        assert_eq!(out.code, 4);
+    }
+}
+
+#[test]
+fn chunk_extensions_and_odd_spacing_after_the_size_are_fine() {
+    let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 3 ;x=1\r\nabc\r\nA;y\r\n0123456789\r\n0\r\n\r\n";
+    let gw = gateway_probing_with(move || Response::raw(wire));
+    let fakes = Fakes::new(0);
+    let out = connect(&gw, &fakes, &[], "tok\n");
+    assert_eq!(out.code, 0, "{}", out.stderr);
 }
 
 #[test]

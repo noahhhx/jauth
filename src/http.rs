@@ -29,6 +29,8 @@ pub enum Failure {
 /// `HttpClient`'s redirect limit is 5, and the fifth redirect response is returned as is.
 const MAX_REDIRECTS: usize = 5;
 const MAX_HEAD: usize = 64 * 1024;
+/// `ResponseContent.MAX_CHUNK_HEADER_SIZE`.
+const MAX_CHUNK_HEADER: usize = 2050;
 
 pub struct Client {
     ac_version: String,
@@ -36,11 +38,15 @@ pub struct Client {
     tls: Arc<ClientConfig>,
 }
 
+/// A response whose head has arrived; the body is still on the wire.
 struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    reader: Reader,
 }
+
+/// `Http1Response.MAX_IGNORE`: the largest redirect body the JDK bothers to drain.
+const MAX_IGNORE: i64 = 1024;
 
 impl Reply {
     fn header(&self, name: &str) -> Option<&str> {
@@ -48,6 +54,45 @@ impl Reply {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    /// Reads the whole body. Like the JDK, which drops its request timer once the headers are
+    /// in, this waits as long as the peer takes.
+    fn read_body(&mut self) -> Result<Vec<u8>, Failure> {
+        if self.status == 204 || self.status == 304 || (100..200).contains(&self.status) {
+            return Ok(Vec::new());
+        }
+        let chunked = self
+            .header("Transfer-Encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        if chunked {
+            return self.reader.read_chunked();
+        }
+        let length = self.header("Content-Length").map(str::to_owned);
+        match length {
+            Some(len) => {
+                let len: usize = len.trim().parse().map_err(|_| Failure::Other)?;
+                self.reader.read_exact(len)
+            }
+            None => {
+                while self.reader.fill()? > 0 {}
+                let rest = self.reader.buf.len() - self.reader.pos;
+                Ok(self.reader.take(rest))
+            }
+        }
+    }
+
+    /// `Exchange.ignoreBody` for a redirect that is about to be followed: the JDK drains a body
+    /// announced as at most 1024 bytes and shrugs off any failure doing so; any other body is
+    /// simply abandoned.
+    fn ignore_body(mut self) {
+        let small = self
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .is_some_and(|n| (0..=MAX_IGNORE).contains(&n));
+        if small {
+            let _ = self.read_body();
+        }
     }
 }
 
@@ -70,9 +115,13 @@ impl Client {
                 ("Host", host_header(&current)),
                 ("User-Agent", user_agent.clone()),
             ];
-            let reply = self.exchange(&current, "GET", &headers, &[], false)?;
-            if !is_redirecting(reply.status) {
-                break reply.status;
+            let mut reply = self.exchange(&current, "GET", &headers, &[])?;
+            let status = reply.status;
+            if !is_redirecting(status) {
+                // `BodyHandlers.discarding()` still reads the body through; a short or broken
+                // one fails the request.
+                reply.read_body()?;
+                break status;
             }
             let location = reply.header("Location").ok_or(Failure::Other)?;
             let target = current.resolve(&Uri::create(location).map_err(|_| Failure::Other)?);
@@ -85,11 +134,13 @@ impl Client {
                 .is_some_and(|s| s.eq_ignore_ascii_case("https"));
             redirects += 1;
             if !(same_scheme || https) || redirects >= MAX_REDIRECTS {
-                break reply.status;
+                reply.read_body()?;
+                break status;
             }
             if target.host().is_none() {
                 return Err(Failure::Other);
             }
+            reply.ignore_body();
             current = target;
         };
         if status >= 400 {
@@ -118,11 +169,12 @@ impl Client {
             ("X-Support-HTTP-Auth", "true".to_owned()),
             ("X-Transcend-Version", "1".to_owned()),
         ];
-        let reply = self.exchange(endpoint, "POST", &headers, xml.as_bytes(), true)?;
+        let mut reply = self.exchange(endpoint, "POST", &headers, xml.as_bytes())?;
+        let body = reply.read_body()?;
         if reply.status >= 400 {
             return Err(Failure::Status);
         }
-        Ok(reply.body)
+        Ok(body)
     }
 }
 
@@ -232,12 +284,11 @@ impl Client {
         method: &str,
         headers: &[(&str, String)],
         body: &[u8],
-        read_body: bool,
     ) -> Result<Reply, Failure> {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            match self.attempt(uri, method, headers, body, read_body) {
+            match self.attempt(uri, method, headers, body) {
                 Ok(reply) => return Ok(reply),
                 Err(a) if a.retry && method == "GET" && attempts < 2 => {}
                 Err(a) => return Err(a.failure),
@@ -251,7 +302,6 @@ impl Client {
         method: &str,
         headers: &[(&str, String)],
         body: &[u8],
-        read_body: bool,
     ) -> Result<Reply, Attempt> {
         check_uri(uri)?;
         let deadline = Deadline::new(self.timeout);
@@ -268,8 +318,8 @@ impl Client {
         let mut conn = ClientConnection::new(self.tls.clone(), name).map_err(|_| Failure::Other)?;
         let mut tcp = tcp;
 
-        set_timeouts(&tcp, deadline.remaining()?)?;
         while conn.is_handshaking() {
+            set_timeouts(&tcp, deadline.remaining()?)?;
             conn.complete_io(&mut tcp).map_err(|e| io_attempt(&e))?;
         }
         let mut stream = StreamOwned::new(conn, tcp);
@@ -293,25 +343,24 @@ impl Client {
             pos: 0,
             received: false,
             gone: false,
+            deadline: Some(deadline),
         };
-        set_timeouts(&reader.stream.sock, deadline.remaining()?)?;
-        let (status, reply_headers) = reader.read_head().map_err(|failure| Attempt {
+        let (status, headers) = reader.read_head().map_err(|failure| Attempt {
             failure,
             retry: reader.gone && !reader.received,
         })?;
-        let mut reply = Reply {
+        // The request timeout only runs until the head is in; see `Reply::read_body`.
+        reader.deadline = None;
+        reader
+            .stream
+            .sock
+            .set_read_timeout(None)
+            .map_err(|_| Failure::Other)?;
+        Ok(Reply {
             status,
-            headers: reply_headers,
-            body: Vec::new(),
-        };
-        if read_body {
-            set_timeouts(
-                &reader.stream.sock,
-                self.timeout.max(Duration::from_millis(1)),
-            )?;
-            reply.body = reader.read_body(&reply)?;
-        }
-        Ok(reply)
+            headers,
+            reader,
+        })
     }
 
     fn connect(&self, host: &str, port: u16, deadline: &Deadline) -> Result<TcpStream, Failure> {
@@ -356,6 +405,9 @@ struct Reader {
     received: bool,
     /// Whether the last read failed because the peer ended or reset the connection.
     gone: bool,
+    /// The request deadline, while it still applies: every read gets only the time left, so a
+    /// peer trickling bytes cannot stretch it.
+    deadline: Option<Deadline>,
 }
 
 impl Reader {
@@ -365,6 +417,10 @@ impl Reader {
         if self.pos > 0 && self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
+        }
+        if let Some(deadline) = &self.deadline {
+            let left = deadline.remaining()?;
+            set_timeouts(&self.stream.sock, left)?;
         }
         let mut chunk = [0u8; 8192];
         match self.stream.read(&mut chunk) {
@@ -418,28 +474,6 @@ impl Reader {
         }
     }
 
-    fn read_body(&mut self, reply: &Reply) -> Result<Vec<u8>, Failure> {
-        if reply.status == 204 || reply.status == 304 || (100..200).contains(&reply.status) {
-            return Ok(Vec::new());
-        }
-        let chunked = reply
-            .header("Transfer-Encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-        if chunked {
-            return self.read_chunked();
-        }
-        match reply.header("Content-Length") {
-            Some(len) => {
-                let len: usize = len.trim().parse().map_err(|_| Failure::Other)?;
-                self.read_exact(len)
-            }
-            None => {
-                while self.fill()? > 0 {}
-                Ok(self.take(self.buf.len() - self.pos))
-            }
-        }
-    }
-
     fn take(&mut self, n: usize) -> Vec<u8> {
         let out = self.buf[self.pos..self.pos + n].to_vec();
         self.pos += n;
@@ -455,32 +489,72 @@ impl Reader {
         Ok(self.take(n))
     }
 
-    fn read_line(&mut self) -> Result<String, Failure> {
-        loop {
-            if let Some(i) = self.buf[self.pos..].windows(2).position(|w| w == b"\r\n") {
-                let line = self.take(i);
-                self.pos += 2;
-                return Ok(String::from_utf8_lossy(&line).into_owned());
-            }
+    fn next_byte(&mut self) -> Result<u8, Failure> {
+        while self.pos >= self.buf.len() {
             if self.fill()? == 0 {
+                return Err(Failure::Other);
+            }
+        }
+        self.pos += 1;
+        Ok(self.buf[self.pos - 1])
+    }
+
+    fn expect_crlf(&mut self) -> Result<(), Failure> {
+        if self.next_byte()? == b'\r' && self.next_byte()? == b'\n' {
+            Ok(())
+        } else {
+            Err(Failure::Other)
+        }
+    }
+
+    /// `ResponseContent.ChunkedBodyParser.tryReadChunkLen`: hex digits, then anything up to the
+    /// CR is a chunk extension. Nothing but digits may precede it, and the CR needs an LF.
+    fn read_chunk_size(&mut self) -> Result<usize, Failure> {
+        let (mut size, mut digits, mut extension, mut cr) = (0usize, 0usize, 0usize, false);
+        loop {
+            if extension + digits >= MAX_CHUNK_HEADER {
+                return Err(Failure::Other);
+            }
+            let c = self.next_byte()?;
+            if cr {
+                return if c == b'\n' {
+                    Ok(size)
+                } else {
+                    Err(Failure::Other)
+                };
+            }
+            if c == b'\r' {
+                cr = true;
+                if digits == 0 {
+                    return Err(Failure::Other);
+                }
+            } else if extension > 0 {
+                extension += 1;
+            } else if let Some(digit) = char::from(c).to_digit(16) {
+                digits += 1;
+                size = size * 16 + digit as usize;
+                if size > i32::MAX as usize {
+                    return Err(Failure::Other);
+                }
+            } else if digits > 0 {
+                extension += 1;
+            } else {
                 return Err(Failure::Other);
             }
         }
     }
 
+    /// The JDK has no notion of trailers: the last chunk must be followed by a bare CRLF.
     fn read_chunked(&mut self) -> Result<Vec<u8>, Failure> {
         let mut body = Vec::new();
         loop {
-            let line = self.read_line()?;
-            let size = line.split(';').next().unwrap_or_default().trim();
-            let size = usize::from_str_radix(size, 16).map_err(|_| Failure::Other)?;
-            if size == 0 {
-                while !self.read_line()?.is_empty() {}
-                return Ok(body);
+            let size = self.read_chunk_size()?;
+            if size > 0 {
+                body.extend(self.read_exact(size)?);
             }
-            body.extend(self.read_exact(size)?);
-            if !self.read_line()?.is_empty() {
-                return Err(Failure::Other);
+            self.expect_crlf()?;
+            if size == 0 {
+                return Ok(body);
             }
         }
     }

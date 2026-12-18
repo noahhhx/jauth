@@ -96,6 +96,16 @@ def conn(*extra, drop=()):
     return [a for a in CONN if not any(a.startswith(x) for x in drop)] + list(extra)
 
 
+WIRE_200 = b"HTTP/1.1 200 OK\r\n"
+WIRE_CHUNKED = WIRE_200 + b"Transfer-Encoding: chunked\r\n\r\n"
+
+
+def chunks(text, ext=b"", trailer=b""):
+    """`text` as one chunk (size line carries `ext`), then the last chunk and `trailer` lines."""
+    data = text.encode()
+    return b"%x%s\r\n%s\r\n0\r\n%s\r\n" % (len(data), ext, data, trailer)
+
+
 def post_init(*resps):
     """Scripted POST / sequence. A lone response is followed by the happy 'complete' reply."""
     resps = list(resps)
@@ -240,6 +250,27 @@ SCENARIOS = [
               "GET /n": [R(200, close=True), R(200, "ok")], "POST /n": [R(200, INIT), R(200, DONE)]}),
     S("probe/connection-refused", host="localhost:1"),
     S("probe/timeout-1s", args=conn("--timeout=1"), routes={"GET /": [R(200, "slow", delay=3)]}),
+    S("probe/timeout-2s-trickled-head", args=conn("--timeout=2"),
+      routes={"GET /": [R(wire=b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", pace=0.25)],
+              "POST /": [R(200, INIT), R(200, DONE)]}),
+    S("probe/body-truncated", routes={"GET /": [R(wire=WIRE_200 + b"Content-Length: 100\r\n\r\nabc")]}),
+    S("probe/body-truncated-then-404-is-network-error",
+      routes={"GET /": [R(wire=b"HTTP/1.1 404 NF\r\nContent-Length: 100\r\n\r\nabc")]}),
+    S("probe/body-slower-than-timeout-is-fine", args=conn("--timeout=1"),
+      routes={"GET /": [R(wire=WIRE_200 + b"Content-Length: 3\r\n\r\nabc", pace=1.1, pace_from=-3)],
+              "POST /": [R(200, INIT), R(200, DONE)]}),
+    S("probe/redirect-truncated-body-ignored",
+      routes={"GET /": [R(wire=b"HTTP/1.1 302 Found\r\nLocation: /n\r\nContent-Length: 100\r\n\r\nabc")],
+              **landing("/n")}),
+    S("probe/redirect-loop-truncated-bodies-last-one-is-fatal",
+      routes={"GET /": [R(wire=b"HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 100\r\n\r\nabc")]}),
+    S("probe/chunked-ok", routes={"GET /": [R(wire=WIRE_CHUNKED + b"3;x=1\r\nabc\r\n0\r\n\r\n")],
+                                  "POST /": [R(200, INIT), R(200, DONE)]}),
+    S("probe/chunked-trailer", routes={"GET /": [R(wire=WIRE_CHUNKED + b"3\r\nabc\r\n0\r\nX-T: y\r\n\r\n")]}),
+    S("probe/chunked-plus-size", routes={"GET /": [R(wire=WIRE_CHUNKED + b"+3\r\nabc\r\n0\r\n\r\n")]}),
+    S("probe/chunked-bare-lf-after-data", routes={"GET /": [R(wire=WIRE_CHUNKED + b"3\r\nabc\n0\r\n\r\n")]}),
+    S("probe/chunked-leading-space", routes={"GET /": [R(wire=WIRE_CHUNKED + b" 3\r\nabc\r\n0\r\n\r\n")]}),
+    S("probe/chunked-truncated", routes={"GET /": [R(wire=WIRE_CHUNKED + b"3\r\nabc\r\n")]}),
     S("probe/endpoint-path-with-query",
       routes={**redirect_probe("/auth?x=1&y=2"), **landing("/auth")}),
 
@@ -252,6 +283,10 @@ SCENARIOS = [
     S("init/status-302-empty-body", routes=post_init(R(302, "", {"Location": "/elsewhere"}))),
     S("init/connection-dropped", routes=post_init(R(200, close=True))),
     S("init/timeout-1s", args=conn("--timeout=1"), routes=post_init(R(200, INIT, delay=3))),
+    S("init/body-truncated", routes=post_init(R(wire=WIRE_200 + b"Content-Length: 100\r\n\r\nabc"))),
+    S("init/chunked-ok", routes=post_init(R(wire=WIRE_CHUNKED + chunks(INIT, b";x=1")))),
+    S("init/chunked-trailer", routes=post_init(R(wire=WIRE_CHUNKED + chunks(INIT, trailer=b"X-T: y\r\n")))),
+    S("init/chunked-plus-size", routes=post_init(R(wire=WIRE_CHUNKED + b"+" + chunks(INIT)))),
     S("init/empty-body", routes=post_init(R(200, ""))),
     S("init/not-xml", routes=post_init(R(200, "hello"))),
     S("init/malformed-xml-unclosed", routes=post_init(R(200, "<config-auth><opaque/>"))),
@@ -561,6 +596,18 @@ class Gateway:
                 if resp.get("close"):
                     self.close_connection = True
                     return
+                if resp.get("wire") is not None:
+                    # Verbatim bytes (status line included), optionally dribbled from `pace_from`
+                    # on, one byte per `pace` seconds; then the connection is closed.
+                    wire, cut = resp["wire"], resp.get("pace_from", 0) % (len(resp["wire"]) + 1)
+                    self.wfile.write(wire[:cut])
+                    self.wfile.flush()
+                    for i in range(cut, len(wire)):
+                        time.sleep(resp.get("pace", 0))
+                        self.wfile.write(wire[i:i + 1])
+                        self.wfile.flush()
+                    self.close_connection = True
+                    return
                 data = gw.subst_body(resp.get("body", ""))
                 self.send_response(resp.get("status", 200))
                 for k, v in resp.get("headers", {}).items():
@@ -639,7 +686,7 @@ def make_certs(d):
 
 def resolve_cmd(cmd):
     argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
-    exe = shutil.which(argv[0]) if os.sep not in argv[0] else argv[0]
+    exe = shutil.which(argv[0]) if os.sep not in argv[0] else os.path.abspath(argv[0])
     if exe is None:
         sys.exit(f"parity: cannot find executable {argv[0]!r}")
     return [exe] + argv[1:]

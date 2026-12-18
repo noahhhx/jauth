@@ -51,7 +51,9 @@ subjectAltName=DNS:localhost,IP:127.0.0.1`), plus a second cert whose SAN is
 
 `SCENARIOS` in `parity.py` is plain data: `args`, `stdin` (str/bytes),
 `routes` (`"METHOD /path"` → list of responses, consumed in order, last
-repeats; each has `status`, `headers`, `body` (str/bytes), `delay`, `close`),
+repeats; each has `status`, `headers`, `body` (str/bytes), `delay`, `close`, or
+`wire` (verbatim response bytes, optionally dribbled from `pace_from` on, one byte per
+`pace` seconds, for malformed framing and trickling),
 and knobs `host`, `bind`, `cert`, `plain`, `oc_exit` (int or `kill:SIG`),
 `path_tools`, `browser`/`oc` (`missing`). Placeholders `{HOST} {PORT}
 {BROWSER} {OC} {TMP}` work in args and routes. Add a scenario by appending a

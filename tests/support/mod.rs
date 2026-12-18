@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 /// Writing an executable and forking can race (ETXTBSY), so both happen under this lock.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
@@ -40,7 +41,7 @@ impl Request {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Framing {
     ContentLength,
-    /// Several small chunks, with a trailer.
+    /// Several small chunks with extensions.
     Chunked,
     /// No length at all: the body ends when the connection closes.
     UntilClose,
@@ -51,6 +52,10 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub framing: Framing,
+    /// Everything on the wire, status line included, instead of the fields above.
+    pub wire: Option<Vec<u8>>,
+    /// With `wire`: from this offset on, one byte every so often.
+    pub pace: Option<(usize, Duration)>,
 }
 
 impl Response {
@@ -60,6 +65,8 @@ impl Response {
             headers: vec![],
             body: body.to_owned(),
             framing: Framing::ContentLength,
+            wire: None,
+            pace: None,
         }
     }
 
@@ -69,6 +76,8 @@ impl Response {
             headers: vec![],
             body: String::new(),
             framing: Framing::ContentLength,
+            wire: None,
+            pace: None,
         }
     }
 
@@ -78,7 +87,23 @@ impl Response {
             headers: vec![("Location".into(), location.into())],
             body: String::new(),
             framing: Framing::ContentLength,
+            wire: None,
+            pace: None,
         }
+    }
+
+    /// A response that is exactly these bytes, however malformed.
+    pub fn raw(wire: &[u8]) -> Response {
+        Response {
+            wire: Some(wire.to_vec()),
+            ..Response::status(200)
+        }
+    }
+
+    /// Dribbles the wire bytes from offset `from` on, `delay` apart.
+    pub fn paced(mut self, from: usize, delay: Duration) -> Response {
+        self.pace = Some((from, delay));
+        self
     }
 
     pub fn framed(mut self, framing: Framing) -> Response {
@@ -211,6 +236,18 @@ fn serve(
     log.lock().unwrap().push(request.clone());
 
     let response = handler(&request);
+    if let Some(wire) = &response.wire {
+        let (from, delay) = response.pace.unwrap_or((wire.len(), Duration::ZERO));
+        stream.write_all(&wire[..from.min(wire.len())])?;
+        stream.flush()?;
+        for byte in wire.iter().skip(from) {
+            thread::sleep(delay);
+            stream.write_all(&[*byte])?;
+            stream.flush()?;
+        }
+        stream.conn.send_close_notify();
+        return stream.flush();
+    }
     let mut out = format!("HTTP/1.1 {} Test\r\n", response.status);
     for (k, v) in &response.headers {
         out.push_str(&format!("{k}: {v}\r\n"));
@@ -229,7 +266,7 @@ fn serve(
                 payload.extend_from_slice(piece);
                 payload.extend_from_slice(b"\r\n");
             }
-            payload.extend_from_slice(b"0\r\nX-Trailer: 1\r\n\r\n");
+            payload.extend_from_slice(b"0\r\n\r\n");
         }
         Framing::UntilClose => payload.extend_from_slice(body),
     }
