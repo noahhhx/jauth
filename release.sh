@@ -13,13 +13,16 @@ if [[ -n $(git status --porcelain) ]]; then
   exit 1
 fi
 
+# The tree is clean (checked above), so any failure from here on can restore the version bump.
+trap 'git checkout -- Cargo.toml Cargo.lock' ERR
+
 # The [package] version is the first `version = ` line in Cargo.toml; in Cargo.lock it
 # is the line right after `name = "jauth"`.
 sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
 sed -i "/^name = \"jauth\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/}" Cargo.lock
 
 # Fail before committing anything if the two files disagree.
-cargo update --workspace --locked --offline
+cargo update --workspace --locked
 
 git add Cargo.toml Cargo.lock
 git commit -m "release $VERSION"
