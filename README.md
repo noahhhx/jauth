@@ -74,7 +74,15 @@ nix shell nixpkgs#jdk17 nixpkgs#openssl nixpkgs#python3 -c \
 
 It builds the Java reference from git rev `698d4ec` itself. See `parity/README.md`.
 
-Known differences: JVM stack traces after an uncaught exception are not reproduced (the
-`Exception in thread "main" ...` line is), the probe's default `User-Agent` differs, and a few
-exotic XML inputs that mix malformed UTF-8 and a well-formedness error in the same token may print
-the Xerces `[Fatal Error]` line differently.
+### Known differences from the Java version
+
+- TLS is rustls with the ring provider: it has no CBC cipher suites and rejects RSA keys under 2048
+  bits, both of which the JDK accepts, so a very old gateway fails with the TLS error.
+- The trust store is the system one (or `SSL_CERT_FILE`), not the JDK's `cacerts`.
+- HTTP/1.1 only; the JDK offers h2.
+- Output is always UTF-8, whatever the locale.
+- JVM stack traces after an uncaught exception are not reproduced (the `Exception in thread "main"
+  ...` line is).
+- The probe's `User-Agent` differs.
+- A few exotic XML inputs that mix malformed UTF-8 and a well-formedness error in the same token may
+  print the Xerces `[Fatal Error]` line differently.

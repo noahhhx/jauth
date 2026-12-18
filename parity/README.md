@@ -17,7 +17,7 @@ python3 parity/parity.py --list | --dump -k NAME | --selftest
   (`--rev`, default `698d4ec`; `--repo`, default this repo), so it works after
   the Java is deleted from the tree.
 * Exit 0 iff every scenario matches. Prints `PASS`/`FAIL` per scenario and a
-  unified diff (A = `-`, B = `+`) for failures. ~227 scenarios, ~70 s at `-j8`.
+  unified diff (A = `-`, B = `+`) for failures. ~250 scenarios, ~70 s at `-j8`.
 * `-k` filters by name substring (repeatable); `--dump` prints A's full
   transcript for the selected scenarios (use it to see what a scenario does);
   `--ignore-header NAME` ignores a header on every request.
