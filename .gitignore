@@ -40,3 +40,10 @@ build/
 /.idea
 dependency-reduced-pom.xml
 .mise.toml
+
+### Nix / devenv ###
+.devenv/
+.devenv*
+/result
+/target
+.direnv/
