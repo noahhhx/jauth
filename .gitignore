@@ -47,3 +47,4 @@ dependency-reduced-pom.xml
 /result
 /target
 .direnv/
+__pycache__/
